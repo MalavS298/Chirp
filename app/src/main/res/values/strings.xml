@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Chirp</string>
+    <string name="accessibility_service_description">Chirp uses this service to detect when a blocked app is opened during a focus session or after hitting your daily limit, and show the Chirp focus shield.</string>
+</resources>
