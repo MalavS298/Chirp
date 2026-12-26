@@ -11,6 +11,7 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
@@ -242,13 +243,57 @@ class SupabaseSyncManager(
         }
     }
 
+    suspend fun getRemoteEmergencyUsed(thisMonday: String): Int {
+        val raw = api("/user_state?select=emergency_week,emergency_used&limit=1") ?: return 0
+        val arr = JSONArray(raw)
+        if (arr.length() == 0) return 0
+        val r = arr.getJSONObject(0)
+        return if (r.optString("emergency_week", "") == thisMonday) r.optInt("emergency_used", 0) else 0
+    }
+
+    suspend fun postEmergencyUnlock(thisMonday: String, used: Int) {
+        val a = storage.current.auth ?: return
+        if (a.mode != "supabase") return
+        val userStatePayload = JSONObject().apply {
+            put("user_id", a.user.id)
+            put("nuke_until", JSONObject.NULL)
+            put("emergency_week", thisMonday)
+            put("emergency_used", used)
+        }
+        api(
+            path = "/user_state?on_conflict=user_id",
+            method = "POST",
+            body = userStatePayload.toString(),
+            prefer = "resolution=merge-duplicates,return=minimal"
+        )
+
+        val sessionPayload = JSONObject().apply {
+            put("user_id", a.user.id)
+            put("active", false)
+            put("started_at", JSONObject.NULL)
+            put("ends_at", JSONObject.NULL)
+            put("updated_by", "android")
+        }
+        api(
+            path = "/active_session?on_conflict=user_id",
+            method = "POST",
+            body = sessionPayload.toString(),
+            prefer = "resolution=merge-duplicates,return=minimal"
+        )
+    }
+
     suspend fun clearNuke() {
         val a = storage.current.auth ?: return
         if (a.mode != "supabase") return
         try {
+            val thisMonday = ChirpHelpers.weekKey()
+            val s = storage.current
+            val curLocalUsed = if (s.emergency.week == thisMonday) s.emergency.used else 0
             val payload = JSONObject().apply {
                 put("user_id", a.user.id)
                 put("nuke_until", JSONObject.NULL)
+                put("emergency_week", thisMonday)
+                put("emergency_used", curLocalUsed)
             }
             api(
                 path = "/user_state?on_conflict=user_id",
@@ -263,23 +308,46 @@ class SupabaseSyncManager(
         }
     }
 
-    private suspend fun syncNuke(s: ChirpState, a: ChirpAuth) {
+    private suspend fun syncUserState(s: ChirpState, a: ChirpAuth) {
         if (s.nukePending) {
             clearNuke()
             return
         }
-        val raw = api("/user_state?select=nuke_until&limit=1") ?: return
+        val thisMonday = ChirpHelpers.weekKey()
+        val raw = api("/user_state?select=nuke_until,emergency_week,emergency_used&limit=1") ?: return
         val arr = JSONArray(raw)
         val remoteMs = if (arr.length() > 0) {
             ChirpHelpers.parseIso(arr.getJSONObject(0).optString("nuke_until")) ?: 0L
         } else 0L
-        val localMs = s.nukeUntil
-        if (remoteMs > localMs) {
-            storage.update { it.copy(nukeUntil = remoteMs) }
-        } else if (localMs > remoteMs) {
+
+        val remoteWeek = if (arr.length() > 0) arr.getJSONObject(0).optString("emergency_week", "") else ""
+        val remoteUsed = if (arr.length() > 0) arr.getJSONObject(0).optInt("emergency_used", 0) else 0
+
+        val remoteUsedForMonday = if (remoteWeek == thisMonday) remoteUsed else 0
+        val localUsedForMonday = if (s.emergency.week == thisMonday) s.emergency.used else 0
+
+        // Always keeping the larger count for this Monday
+        val bestUsed = max(remoteUsedForMonday, localUsedForMonday)
+        val bestWeek = if (bestUsed > 0) thisMonday else (s.emergency.week.ifBlank { remoteWeek.ifBlank { thisMonday } })
+        val bestNukeMs = max(remoteMs, s.nukeUntil)
+
+        if (bestUsed > localUsedForMonday || bestNukeMs > s.nukeUntil || (s.emergency.week != bestWeek && bestWeek.isNotEmpty())) {
+            storage.update { current ->
+                current.copy(
+                    nukeUntil = bestNukeMs,
+                    emergency = EmergencyState(week = bestWeek, used = bestUsed)
+                )
+            }
+        }
+
+        val current = storage.current
+        val curLocalUsed = if (current.emergency.week == thisMonday) current.emergency.used else 0
+        if (current.nukePending || current.nukeUntil > remoteMs || curLocalUsed > remoteUsedForMonday) {
             val payload = JSONObject().apply {
                 put("user_id", a.user.id)
-                put("nuke_until", ChirpHelpers.toIso(localMs) ?: JSONObject.NULL)
+                put("nuke_until", ChirpHelpers.toIso(current.nukeUntil.takeIf { it > System.currentTimeMillis() }) ?: JSONObject.NULL)
+                put("emergency_week", thisMonday)
+                put("emergency_used", curLocalUsed)
             }
             api(
                 path = "/user_state?on_conflict=user_id",
@@ -287,6 +355,7 @@ class SupabaseSyncManager(
                 body = payload.toString(),
                 prefer = "resolution=merge-duplicates,return=minimal"
             )
+            storage.update { it.copy(nukePending = false) }
         }
     }
 
@@ -385,7 +454,7 @@ class SupabaseSyncManager(
             if (force || now - lastBulk > 15_000L) {
                 lastBulk = now
                 syncGroups(storage.current, a)
-                syncNuke(storage.current, a)
+                syncUserState(storage.current, a)
                 pushBulkAndPullSessions(storage.current, a)
             }
             setStatus(true)

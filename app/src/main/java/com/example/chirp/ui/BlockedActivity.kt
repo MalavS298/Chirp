@@ -108,6 +108,17 @@ class BlockedActivity : ComponentActivity() {
                 }
             }
 
+            // Periodic Supabase sync every 5s while signed in
+            LaunchedEffect(state.auth?.user?.id) {
+                if (state.auth != null) {
+                    app.syncManager.run(force = true)
+                    while (true) {
+                        delay(5000L)
+                        app.syncManager.run(force = false)
+                    }
+                }
+            }
+
             ChirpTheme(darkTheme = darkTheme) {
                 val p = ChirpTheme.palette
                 val session = state.session

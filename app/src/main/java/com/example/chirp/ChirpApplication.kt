@@ -134,28 +134,56 @@ class ChirpApplication : Application() {
     fun emergencyUnlock(): EmergencyResult {
         val s = storage.current
         if (s.auth == null) return EmergencyResult(false, "signed-out", 0)
-        val left = ChirpHelpers.emergencyLeft(s)
+        val thisMonday = ChirpHelpers.weekKey()
+        val currentUsed = if (s.emergency.week == thisMonday) s.emergency.used else 0
+        val left = maxOf(0, ChirpConfig.EMERGENCY_PER_WEEK - currentUsed)
         val hadSession = s.session != null
         val nuked = ChirpHelpers.isNuked(s)
+
         if (!hadSession && !nuked) {
             return EmergencyResult(false, "nothing", left)
         }
         if (left <= 0) {
             return EmergencyResult(false, "none-left", 0)
         }
-        val wk = ChirpHelpers.weekKey()
-        val used = (if (s.emergency.week == wk) s.emergency.used else 0) + 1
+
+        val nextUsed = currentUsed + 1
+        val remainingLeft = maxOf(0, ChirpConfig.EMERGENCY_PER_WEEK - nextUsed)
+
         storage.update {
             it.copy(
-                emergency = EmergencyState(week = wk, used = used),
-                nukeUntil = 0L
+                emergency = EmergencyState(week = thisMonday, used = nextUsed),
+                nukeUntil = 0L,
+                session = null
             )
         }
         if (hadSession) {
-            endSession()
+            val end = System.currentTimeMillis()
+            val active = s.session
+            if (active != null) {
+                val minutes = (((end - active.startedAt) / 60_000.0).roundToInt()).coerceAtLeast(0)
+                val entry = FocusLogEntry(start = active.startedAt, end = end, minutes = minutes, source = "android")
+                storage.update { st -> st.copy(log = st.log + entry) }
+                appScope.launch { syncManager.pushFinished(entry) }
+            }
         }
-        appScope.launch { syncManager.clearNuke() }
-        return EmergencyResult(true, "", ChirpConfig.EMERGENCY_PER_WEEK - used)
+
+        appScope.launch {
+            try {
+                val remoteUsed = syncManager.getRemoteEmergencyUsed(thisMonday)
+                val finalUsed = maxOf(remoteUsed + 1, nextUsed)
+                if (finalUsed > nextUsed) {
+                    storage.update {
+                        it.copy(emergency = EmergencyState(week = thisMonday, used = finalUsed))
+                    }
+                }
+                syncManager.postEmergencyUnlock(thisMonday, finalUsed)
+            } catch (_: Exception) {
+                // If offline, count it locally and push later, always keeping the larger count
+            }
+        }
+
+        return EmergencyResult(true, "", remainingLeft)
     }
 
     fun saveGroups(groups: List<LimitGroup>) {
